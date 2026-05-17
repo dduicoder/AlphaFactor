@@ -1,0 +1,11 @@
+--extra-index-url https://download.pytorch.org/whl/cu124
+torch==2.6.0+cu124; platform_system == "Linux"
+torch; platform_system != "Linux"
+numpy
+pandas
+scikit-learn
+pyyaml
+tqdm
+matplotlib
+pytest
+python-chess

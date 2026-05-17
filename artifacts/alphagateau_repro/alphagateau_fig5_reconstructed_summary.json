@@ -1,0 +1,46 @@
+{
+  "chess_2024-08-20:00h13": {
+    "label": "AlphaGateau 5 layers 500 iterations",
+    "n_points": 250,
+    "last": {
+      "run": "chess_2024-08-20:00h13",
+      "label": "AlphaGateau 5 layers 500 iterations",
+      "iteration": 499,
+      "elo": 2104,
+      "std": 21.22651246936495,
+      "elo_minus_2sigma": 2061.54697506127,
+      "elo_plus_2sigma": 2146.45302493873
+    },
+    "max": {
+      "run": "chess_2024-08-20:00h13",
+      "label": "AlphaGateau 5 layers 500 iterations",
+      "iteration": 481,
+      "elo": 2156,
+      "std": 19.442267382343058,
+      "elo_minus_2sigma": 2117.115465235314,
+      "elo_plus_2sigma": 2194.884534764686
+    }
+  },
+  "chess_2024-09-09:16h58": {
+    "label": "AlphaZero 5 layers 500 iterations",
+    "n_points": 250,
+    "last": {
+      "run": "chess_2024-09-09:16h58",
+      "label": "AlphaZero 5 layers 500 iterations",
+      "iteration": 499,
+      "elo": 667,
+      "std": 18.901517465682367,
+      "elo_minus_2sigma": 629.1969650686352,
+      "elo_plus_2sigma": 704.8030349313648
+    },
+    "max": {
+      "run": "chess_2024-09-09:16h58",
+      "label": "AlphaZero 5 layers 500 iterations",
+      "iteration": 481,
+      "elo": 690,
+      "std": 18.60793816632522,
+      "elo_minus_2sigma": 652.7841236673496,
+      "elo_plus_2sigma": 727.2158763326504
+    }
+  }
+}

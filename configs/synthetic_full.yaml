@@ -1,0 +1,31 @@
+seed: 42
+
+data:
+  num_train: 1000
+  num_val: 200
+  num_test: 200
+  num_variables: 100
+  num_factors: 200
+  var_feat_dim: 16
+  factor_feat_dim: 8
+  num_types: 4
+  min_arity: 2
+  max_arity: 5
+
+model:
+  hidden_dim: 128
+  num_layers: 3
+  num_heads: 4
+  dropout: 0.1
+  use_time: true
+  num_factor_types: 4
+
+training:
+  batch_size: 16
+  lr: 0.001
+  weight_decay: 0.00001
+  epochs: 30
+  patience: 8
+  device: auto
+  num_threads: 1
+  checkpoint_path: checkpoints/best_synthetic_full.pt

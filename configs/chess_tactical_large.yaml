@@ -1,0 +1,23 @@
+seed: 42
+data:
+  heuristic_positions: 8192
+  heuristic_max_random_plies: 30
+  val_fraction: 0.1
+  test_fraction: 0.1
+  graph_structure: tactical
+model:
+  architecture: fgnn
+  hidden_dim: 128
+  num_layers: 6
+  num_heads: 4
+  dropout: 0.1
+training:
+  device: auto
+  num_threads: 1
+  batch_size: 32
+  epochs: 8
+  lr: 0.0003
+  weight_decay: 0.0001
+  value_weight: 0.25
+  patience: 3
+  checkpoint_path: checkpoints/best_chess_fgnn_tactical_large.pt

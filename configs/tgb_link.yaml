@@ -1,0 +1,22 @@
+seed: 42
+
+data:
+  dataset_name: tgbl-wiki-v2
+  history_window: 1000
+  batch_size_events: 200
+  num_negative_samples: 20
+
+model:
+  hidden_dim: 128
+  num_layers: 2
+  num_heads: 4
+  dropout: 0.1
+  use_time: true
+  use_factor_type: true
+
+training:
+  lr: 0.0005
+  weight_decay: 0.00001
+  epochs: 20
+  patience: 5
+  device: auto

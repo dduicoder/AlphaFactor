@@ -1,0 +1,27 @@
+seed: 42
+
+data:
+  path: null
+  graph_structure: basic
+  max_positions: 64
+  val_fraction: 0.125
+  test_fraction: 0.125
+  heuristic_positions: 64
+  heuristic_max_random_plies: 8
+
+model:
+  hidden_dim: 32
+  num_layers: 2
+  num_heads: 4
+  dropout: 0.1
+
+training:
+  batch_size: 8
+  lr: 0.001
+  weight_decay: 0.00001
+  value_weight: 0.25
+  epochs: 1
+  patience: 1
+  device: auto
+  num_threads: 1
+  checkpoint_path: checkpoints/best_chess_fgnn_smoke.pt

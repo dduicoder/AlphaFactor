@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environments
+.venv/
+venv/
+.env
+
+# OS/editor
+.DS_Store
+.idea/
+.vscode/
+
+# Generated experiments and heavy artifacts
+outputs/
+checkpoints/
+logs/
+runs/
+wandb/
+.omx/
+*.ckpt
+*.pt
+*.pth
+
+# LaTeX build byproducts
+report/*.aux
+report/*.bbl
+report/*.blg
+report/*.log
+report/*.out
+report/*.toc
+report/*.fls
+report/*.fdb_latexmk
+
+# Local scratch
+scratch/
+tmp/

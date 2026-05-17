@@ -1,0 +1,29 @@
+seed: 42
+
+data:
+  path: null
+  graph_structure: basic
+  max_positions: 2000
+  val_fraction: 0.1
+  test_fraction: 0.1
+  heuristic_positions: 512
+  heuristic_max_random_plies: 20
+
+model:
+  architecture: alphagateau
+  hidden_dim: 128
+  num_layers: 5
+  num_heads: 4
+  dropout: 0.1
+  mix_edge_node: true
+
+training:
+  batch_size: 16
+  lr: 0.0005
+  weight_decay: 0.00001
+  value_weight: 0.25
+  epochs: 5
+  patience: 3
+  device: auto
+  num_threads: 1
+  checkpoint_path: checkpoints/best_chess_alphagateau.pt

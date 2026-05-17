@@ -1,0 +1,506 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsfonts,mathtools}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{hyperref}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{caption}
+\usepackage{subcaption}
+
+\usetikzlibrary{arrows.meta,positioning,fit,calc,shapes.geometric,backgrounds}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\newcommand{\ours}{Chess-FGNN}
+\newcommand{\alphagateau}{AlphaGATEAU}
+\newcommand{\fgnn}{FGNN}
+\newcommand{\V}{\mathcal{V}}
+\newcommand{\F}{\mathcal{F}}
+\newcommand{\E}{\mathcal{E}}
+\newcommand{\N}{\mathcal{N}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\softmax}{\operatorname{softmax}}
+\newcommand{\AGG}{\operatorname{AGG}}
+\newcommand{\uci}{\operatorname{uci}}
+
+\title{Sparse Tactical Factor Graph Neural Networks for Chess\\
+\large A Technical Report on Legal-Move Factors, Motif Incidence, and Low-Rank Product Message Passing}
+\author{CS471 Project Technical Report\\
+\small Repository artifact: \texttt{report/chess\_fgnn\_report.tex}}
+\date{May 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Modern neural chess agents inherit two powerful but partially orthogonal ideas.  The first is AlphaZero-style self-play with Monte Carlo tree search (MCTS), where a neural network supplies a policy and value oracle for search.  The second is graph-structured representation learning, where the geometric and relational structure of the game is exposed to the network.  \alphagateau{} demonstrates that representing chess as an edge-featured graph can dramatically improve training speed relative to a small convolutional AlphaZero baseline, reporting a self-play Elo of roughly $2105\pm42$ under its internal weighted least-squares evaluation protocol.  Factor Graph Neural Networks (FGNNs), meanwhile, show how higher-order dependencies can be expressed by bipartite variable--factor graphs and processed by neuralized belief-propagation-like updates, with strong results on molecular property prediction when factors encode local chemical neighborhoods.
+
+This report studies a synthesis of these ideas for chess.  We formulate each position as a sparse bipartite graph whose variable nodes are board squares and whose factor nodes are currently legal moves.  A legal move is therefore not an index in a fixed action table but a first-class factor with incident square variables.  The minimal graph connects each move factor to its source and destination squares.  We then introduce tactical motif incidence rules that attach a move factor to additional, explicitly selected square variables: pin rays, discovered-attack lines, fork targets, pawn-race corridors, king rings, castling transit squares, checking rays, and attackers/defenders of tactically salient anchors.  This design is inspired by the molecular FGNN construction in which factors centered at atoms connect local neighborhoods in order to expose valence and functional-group constraints.
+
+We implement two message-passing families over the same sparse chess factor graphs: an attention-based FGNN/GATEAU hybrid and a low-rank product FGNN layer inspired by low-rank Sum-Product loopy belief propagation.  The latter aggregates positive rank-space messages in log-space, giving an explicit product bottleneck while retaining trainable neural embeddings.  Preliminary experiments on a small Stockfish-labeled dataset show that factor-graph structure matters: among attention models, discovered-attack factors achieve the lowest supervised policy loss in a 1024-position sweep, while among low-rank product models, pawn-structure factors achieve the best supervised loss and the strongest weak-pool Elo.  However, hard-baseline evaluation against Stockfish depth 1--4 remains unsuccessful, and all Elo values reported here are internal pool ratings rather than human/FIDE or official \alphagateau{} ratings.  We therefore present the contribution as an architectural and representation study, not as a claim of competitive engine strength.
+\end{abstract}
+
+\section{Introduction}
+
+Chess is a useful stress test for graph representation learning because it is both local and global.  A single move touches two squares, yet its value can depend on pins, king safety, pawn structure, long diagonals, discovered attacks, promotion races, and the opponent's reply.  A pure grid representation gives the network the entire board but asks it to rediscover these relational structures from dense tensors.  A pure legal-action representation gives the model legal moves but can obscure why a move is legal, tactical, or dangerous.  The goal of this project is to expose the useful chess relations directly while keeping the graph sparse enough to train.
+
+Our starting point is \alphagateau{} \citep{rigaux2024alphagateau}.  \alphagateau{} replaces convolutional AlphaZero blocks with edge-featured graph attention blocks.  Its graph nodes are board squares and its edges correspond to valid move-like actions.  The policy head scores edge features, and the value head pools node features.  This is elegant: chess moves are already edge-like objects.  The reported training-speed result is striking: a small \alphagateau{} model reaches an internal Elo around $2105\pm42$, while a similarly shallow AlphaZero-style CNN baseline remains far weaker under the paper's evaluation regime.
+
+The second starting point is Factor Graph Neural Networks (FGNNs) \citep{zhang2023fgnn}.  FGNNs generalize ordinary pairwise message passing by inserting factor nodes that can connect more than two variables.  They are motivated by low-rank Sum-Product loopy belief propagation (LBP): a high-order potential over $n$ variables would naively require an exponential tensor, but if the potential is approximated by a sum of rank-one terms, message updates can be implemented with matrix multiplications and Hadamard products whose cost grows linearly in factor arity for fixed rank.  The paper then neuralizes this scheme, replacing rigid positive belief messages with learned latent embeddings and replacing unstable products with flexible aggregators such as sum or max.  The molecule experiments are particularly informative for chess: factors centered at atoms connect each atom and its neighbors, capturing local high-order chemistry such as valence and functional-group constraints.  Parameters are shared or conditioned by central atom type, bond type, or both.
+
+This report asks: can we build a chess representation that is to tactics what molecular FGNN factors are to local chemistry?  Our answer is a sparse, legal-move factor graph.  Each legal move is a factor.  It always connects to the move's source and destination squares.  Depending on the chosen graph structure, it may also connect to a small number of explicitly selected tactical context squares.  Thus, instead of representing a move merely as an action ID, the model receives a localized relational explanation of what that move touches.
+
+\paragraph{Contributions.}
+This report makes four contributions.
+\begin{enumerate}[leftmargin=2em]
+  \item We define a legal-move factor graph for chess in which each currently legal move is a factor node and each of the 64 board squares is a variable node.  This yields a variable-size policy space: exactly one logit per legal move.
+  \item We introduce tactical motif incidence rules for chess factor graphs.  These rules select square variables for pin rays, discovered attacks, forks, pawn structures, king safety, paths, and attacker/defender neighborhoods.
+  \item We implement two neural architectures over the same factor graphs: an attention-based FGNN/GATEAU hybrid and a low-rank product FGNN layer inspired by low-rank Sum-Product LBP.
+  \item We provide a preliminary evaluation protocol and honest empirical evidence.  Small supervised and weak-pool Elo sweeps show representation differences, but hard Stockfish baselines expose the gap between local tactical imitation and real playing strength.
+\end{enumerate}
+
+\section{Background and Prior Work}
+
+\subsection{AlphaZero and self-play search}
+
+AlphaZero-style agents learn a policy-value network $f_\theta(s)=(\pi_\theta(s),v_\theta(s))$ from self-play guided by MCTS \citep{silver2018alphazero}.  At each position $s$, search refines the raw policy prior into an improved target distribution, and the final game result supplies a value target.  The training loss typically combines policy cross-entropy with value regression:
+\begin{equation}
+  \mathcal{L}(\theta) = -\pi^\top \log \tilde{\pi}_\theta(s) + (z-v_\theta(s))^2 + \lambda \|\theta\|^2.
+\end{equation}
+Modern variants such as MuZero and Gumbel MuZero improve the search and planning machinery \citep{schrittwieser2020muzero,danihelka2022gumbel}.  In this project we use AlphaZero-style ideas as a target direction, but the experiments in this report are primarily supervised or lightweight self-play/weak-pool evaluations, not a full reproduction of AlphaZero-scale self-play.
+
+\subsection{\alphagateau{}: edge-featured graph attention for chess}
+
+\alphagateau{} \citep{rigaux2024alphagateau} argues that chess moves are naturally graph edges rather than image pixels.  A chess position is represented as a graph $G=(V,E)$ where nodes are board squares and edges correspond to valid move-like actions derived from AlphaZero's action encoding.  In $8\times8$ chess, AlphaZero's source-square/action-plane representation has 4672 labels.  \alphagateau{} constructs a smaller graph of valid edges, reported as 1858 valid move edges, and attaches node and edge features.
+
+The central layer, GATEAU, extends graph attention \citep{velickovic2018gat} by updating edge features as well as node features.  In simplified notation, for node features $h_i,h_j$ and edge feature $g_{ij}$,
+\begin{align}
+  g'_{ij} &= W_u h_i + W_e g_{ij} + W_v h_j,\\
+  \alpha_{ij} &= \softmax_j\big(\operatorname{LeakyReLU}(a^\top g'_{ij})\big),\\
+  h'_i &= W_0 h_i + \sum_{j\in\N(i)} \alpha_{ij}\big(W_hh_j + W_g g_{ij}\big).
+\end{align}
+The policy head scores edge features; the value head pools node features.  The official paper reports that a 5-residual-block \alphagateau{} model with roughly 1.0M parameters reached about $2105\pm42$ internal Elo after 500 iterations, compared with $667\pm38$ for a small CNN AlphaZero baseline.  The rating protocol is internal: players are saved checkpoints, matches are run against nearby-strength checkpoints, and a weighted least-squares Elo system is fitted with average rating fixed at 1000.  This distinction matters: those ratings are not FIDE ratings and are not directly comparable to Stockfish depths.
+
+\subsection{Factor Graph Neural Networks}
+
+FGNNs \citep{zhang2023fgnn} begin from probabilistic graphical models.  A factor graph is a bipartite graph $G=(\V,\F,\E)$, with variable nodes $i\in\V$, factor nodes $c\in\F$, and incidence edges $(c,i)\in\E$ when factor $c$ depends on variable $i$.  The joint distribution of discrete variables factorizes as
+\begin{equation}
+  p(x) = \frac{1}{Z}\prod_{c\in\F} \phi_c(x_c).
+\end{equation}
+For a high-order factor over $n_c$ variables with $d$ states each, the full potential tensor has $d^{n_c}$ entries.  FGNNs exploit the observation that many useful high-order dependencies can be approximated by a low-rank CP decomposition:
+\begin{equation}
+  \phi_c(x_1,\ldots,x_{n_c}) \approx \sum_{r=1}^R \prod_{j=1}^{n_c} w^r_{c,j}(x_j),
+\end{equation}
+where $R$ is the rank.  Low-rank Sum-Product LBP then computes messages with projected messages and Hadamard products rather than full tensor marginalization.  In the notation of \citet{zhang2023fgnn}, a factor-to-variable update has the form
+\begin{equation}
+  m_{c\to i} = W_{c,i}\left[\bigodot_{j\in\N(c)\setminus\{i\}} W_{c,j}^\top m_{j\to c}\right],
+  \label{eq:lowrank-lbp}
+\end{equation}
+where $\odot$ is elementwise multiplication in rank space.  This is the algebraic heart of FGNN: project incident messages into a shared low-rank space, combine them multiplicatively, then project back.
+
+The neural FGNN layer relaxes exact BP.  Given variable features $f_i$, factor features $g_c$, and edge features $t_{ci}$, it computes
+\begin{align}
+  \tilde{g}_c &= \AGG_{i:(c,i)\in\E} Q(t_{ci}\mid\Phi_{VF})M([g_c,f_i]\mid\Theta_{VF}),\\
+  \tilde{f}_i &= \AGG_{c:(c,i)\in\E} Q(t_{ci}\mid\Phi_{FV})M([g_c,f_i]\mid\Theta_{FV}).
+\end{align}
+The aggregator can be product-like, sum, max, or a learned set function.  The paper emphasizes that as a neural network the model need not preserve exact BP semantics; it can learn a useful algorithm while retaining the inductive bias that high-order factors should exchange information with their incident variables.
+
+\subsection{Molecular FGNN as the design analogy}
+
+The molecular experiments in \citet{zhang2023fgnn} are the most relevant template for our chess design.  Molecules are ordinary graphs with atoms as nodes and bonds as edges, but important constraints are not merely pairwise.  Valence, geometry, and functional groups involve local neighborhoods.  The FGNN construction adds a factor for every central atom, connecting that atom to its neighbors.  Factor parameters are shared or conditioned by central atom type (CAT), bond type (BT), central atom and bond type (CABT), or central atom, bond, and neighbor atom type (CABTA).  The reported ablations suggest that moderate conditioning---especially central atom and bond type---captures useful structure without over-fragmenting the parameter space.
+
+The analogy to chess is direct.  A move is not evaluated solely by its source and destination; it is evaluated in a local tactical neighborhood.  A knight move may fork two major pieces; a bishop move may uncover a rook attack; a rook move by a pinned piece may be legal only if it remains on the king-pinner ray; a pawn move may be strong because of a promotion corridor.  Like atom-centered molecular factors, chess move-centered factors should connect a central object to the variables that determine its local high-order constraint.
+
+\section{Sparse Legal-Move Factor Graphs for Chess}
+
+\subsection{Core graph definition}
+
+For a board position $b$, let $S=\{0,\ldots,63\}$ denote board squares and let $\mathcal{M}(b)$ denote the set of legal moves in the position.  We construct a bipartite factor graph
+\begin{equation}
+  G_b=(\V_b,\F_b,\E_b), \qquad \V_b=S, \qquad \F_b=\{f_m:m\in\mathcal{M}(b)\}.
+\end{equation}
+The minimal incidence set is
+\begin{equation}
+  \E^{\text{basic}}_b = \{(f_m,\operatorname{from}(m)), (f_m,\operatorname{to}(m)):m\in\mathcal{M}(b)\}.
+\end{equation}
+Thus the policy is naturally variable-sized: the model outputs one logit per legal move factor.  There is no need to predict logits for illegal action labels.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  var/.style={circle,draw=blue!70!black,fill=blue!10,minimum size=7mm,thick},
+  fac/.style={rectangle,rounded corners=2pt,draw=green!50!black,fill=green!10,minimum height=8mm,minimum width=17mm,thick},
+  ctx/.style={circle,draw=orange!80!black,fill=orange!10,minimum size=7mm,thick},
+  >=Latex
+]
+  \node[var] (e2) {$e2$};
+  \node[fac,right=1.8cm of e2] (m) {$e2e4$};
+  \node[var,right=1.8cm of m] (e4) {$e4$};
+  \draw[-] (e2)--(m)--(e4);
+  \node[ctx,above=1.0cm of m] (k) {$K$};
+  \node[ctx,below=1.0cm of m] (a) {$a/d$};
+  \draw[dashed] (m)--(k);
+  \draw[dashed] (m)--(a);
+  \node[align=center,below=1.45cm of m,text width=8.5cm] {A legal move is a factor.  The basic graph connects source and destination.  Tactical variants add sparse context squares such as kings, attackers, defenders, pin rays, and pawn corridors.};
+\end{tikzpicture}
+\caption{Legal-move factor graph.  Square variables are blue; move factors are green; optional tactical context variables are orange.}
+\label{fig:move-factor}
+\end{figure}
+
+\subsection{Node, factor, and edge features}
+
+Each square variable has a 26-dimensional feature vector.  It includes piece type and color, side to move, castling rights, en-passant square, halfmove and fullmove counters, normalized file/rank coordinates, occupancy by side-to-move or opponent, and attack indicators for white and black.
+
+Each move factor has a 34-dimensional feature vector.  It includes moving piece type and color, capture flag, promotion type, castling flag, en-passant flag, check flag, move geometry (ray-like or knight-like), normalized displacement and coordinates, captured piece type, and approximate material delta.
+
+Each incidence edge has an 8-dimensional feature vector:
+\begin{equation}
+  t_{fm,s}=\big[\text{role}_{\text{from}},\text{role}_{\text{to}},\text{role}_{\text{context}},\text{role}_{\text{path}},\Delta x,\Delta y,\text{own occupancy},\text{opponent attacks}\big].
+\end{equation}
+The role bits tell the model why a square is incident to a move factor.  This is important: the same square may be relevant as a destination, a path square, or a contextual attacker/defender.
+
+\subsection{Tactical incidence rules}
+
+The phrase ``tactically relevant squares'' is operationalized by deterministic functions over a \texttt{python-chess} board.  Every rule begins with source and destination.  Additional rules append square variables and then remove duplicates by the pair $(\text{square},\text{role})$.  The implementation caps each motif list to keep graphs sparse.
+
+\paragraph{Attack context.}
+The attack context rule anchors on the move source, move destination, both kings, and both king rings.  For each anchor it adds the anchor itself, white attackers of the anchor, and black attackers of the anchor.  It then pushes the candidate move, adds attackers of the moved piece's destination and attackers of the post-move kings, and pops the move.  Source and destination are removed from the returned context because they are already attached as mandatory edges.  The rule is capped at 12 context squares.
+
+\paragraph{Pin context.}
+The pin rule first checks whether the moving piece is pinned using \texttt{board.is\_pinned}.  If it is not pinned, no extra squares are added.  If it is pinned, the rule adds the friendly king, all squares on the pin ray returned by \texttt{board.pin}, and the first visible opposing bishop, rook, or queen beyond the pinned piece if such a pinner is encountered.  The intuition is to expose the high-order line constraint: king--pinned piece--pinner.
+
+\paragraph{Discovered-attack context.}
+The discovered rule finds friendly sliders (bishops, rooks, queens) and enemy high-value targets (king, queen, rook).  For each slider-target pair, it computes the ray between them.  A move receives discovered context if the move's source square is on that ray, the destination square is not still on that ray, and the source square is the only blocker.  The rule then adds the slider, target, and intervening squares.  A second post-move check branch pushes the move and, if the resulting position is check, adds the enemy king, attackers of that king, and checking ray squares.
+
+\paragraph{Fork context.}
+The fork rule pushes the move and examines attacks from the moved piece's destination square.  It adds attacked enemy kings, queens, rooks, bishops, and knights.  It also adds all attackers of the landing square from both colors, because a fork that immediately loses the forking piece may not be tactically sound.  This rule is capped at 8 context squares.
+
+\paragraph{Pawn context.}
+The pawn rule applies only to pawn moves.  It adds source-adjacent and destination-adjacent files and ranks, then extends a forward corridor from the destination square toward promotion, including adjacent files along the path.  This exposes support pawns, blockers, neighboring enemy pawns, and promotion-race geometry.  The rule is capped at 12 context squares.
+
+\paragraph{King safety context.}
+The king-safety rule adds both kings, both king rings, and attackers of each king and ring square.  If the move is castling, it adds the king transit squares.  If the move gives check, it adds ray squares between the moved piece and the enemy king when aligned.  This rule is capped at 16 context squares.
+
+\begin{table}[t]
+\centering
+\caption{Implemented graph structures.  All structures include source and destination squares.}
+\label{tab:structures}
+\small
+\begin{tabular}{lp{0.42\linewidth}p{0.30\linewidth}}
+\toprule
+Structure & Additional incidence & Intended tactical bias \\
+\midrule
+\texttt{basic} & none & local move identity \\
+\texttt{king} & both kings & global legality / king context \\
+\texttt{path} & sliding path squares & blockers on rays \\
+\texttt{attack} & attack context & local attack/defense \\
+\texttt{tactical} & kings + path + attack context & broad tactical neighborhood \\
+\texttt{pin} & pin ray if moving piece is pinned & line constraint \\
+\texttt{discovered} & uncovered slider-target ray & discovered attacks/checks \\
+\texttt{fork} & post-move attacked valuables + landing attackers & forks and loose forkers \\
+\texttt{pawn} & support/blocker/promotion corridor & pawn structure and races \\
+\texttt{king\_safety} & king rings, attackers, castling/check lines & king exposure \\
+\texttt{motif} & pin + discovered + fork + pawn + king safety & motif-only union \\
+\texttt{tactical\_motifs} & motif + kings + path + attack context & richest sparse graph \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Neural Architectures}
+
+\subsection{Attention FGNN/GATEAU hybrid}
+
+The attention model uses the same bipartite graph but implements a GATEAU-like edge-featured FGNN layer.  Given variable embeddings $h_i$, factor embeddings $g_c$, and edge features $t_{ci}$, it forms an edge state
+\begin{equation}
+  e_{ci}=\operatorname{LeakyReLU}\big(W_v h_i + W_f g_c + W_t t_{ci}\big).
+\end{equation}
+The variable-to-factor pass computes attention weights grouped by factor:
+\begin{equation}
+  \alpha_{ci}^{VF}=\softmax_{i\in\N(c)}(a_{VF}^\top e_{ci}),
+\end{equation}
+then updates each factor by summing transformed variable and edge messages.  After a residual, normalization, and feed-forward block, the factor-to-variable pass recomputes edge states using updated factor embeddings, groups attention by variable, and updates square embeddings.  The policy head is an MLP on factor embeddings; the value head attention-pools square embeddings.
+
+This model inherits the spirit of \alphagateau{} by using edge features for attention, but differs structurally: \alphagateau{} scores graph edges corresponding to global valid move labels, whereas our model scores legal-move factor nodes generated per position.
+
+\subsection{Low-rank product FGNN}
+
+The low-rank product layer is a closer neural analogue of Eq.~\eqref{eq:lowrank-lbp}.  Instead of attention-weighted sums, each incidence edge produces rank-space logits $r_{ci}\in\R^R$ and gates $q_{ci}\in\R^R$.  We map logits to positive messages by
+\begin{equation}
+  p_{ci}=\operatorname{softplus}(r_{ci})+\epsilon,
+\end{equation}
+and aggregate in log-space:
+\begin{equation}
+  z_c = \exp\left(\frac{1}{|\N(c)|}\sum_{i\in\N(c)} \sigma(q_{ci})\odot \log p_{ci}\right).
+\end{equation}
+The normalization by degree and clipping of log-products are engineering stabilizers.  They prevent overflow on high-arity tactical factors while preserving the central low-rank product bottleneck: incident variables interact multiplicatively in rank space.  The result $z_c\in\R^R$ is projected back to the hidden dimension and used to update the factor embedding.  A symmetric product aggregation over incident factors updates each variable.
+
+This is not an exact directed-message implementation of Sum-Product LBP: it uses node-level embeddings, includes the target node in aggregation, and is trained end-to-end.  It is, however, materially different from the attention model because high-order interactions must pass through a positive rank-product channel rather than a softmax-weighted additive channel.
+
+\begin{figure}[t]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  block/.style={rectangle,rounded corners=2pt,draw=black!45,fill=black!3,minimum height=9mm,minimum width=30mm,align=center},
+  arr/.style={->,thick,>=Latex},
+  node distance=11mm
+]
+  \node[block,fill=blue!8] (board) {Board\\features};
+  \node[block,right=of board,fill=green!8] (graph) {Legal-move\\factor graph};
+  \node[block,right=of graph,fill=orange!10] (embed) {Variable/factor\\projections};
+  \node[block,right=of embed,fill=purple!8] (layers) {FGNN layers\\$\V\to\F\to\V$};
+  \node[block,right=of layers,fill=red!8] (heads) {Policy + value\\heads};
+  \draw[arr] (board)--(graph);
+  \draw[arr] (graph)--(embed);
+  \draw[arr] (embed)--(layers);
+  \draw[arr] (layers)--(heads);
+  \node[below=9mm of layers,align=center,text width=8cm] {Attention variant: softmax/scatter-sum.\\Low-rank variant: positive rank messages + log-space product aggregation.};
+\end{tikzpicture}%
+}
+\caption{High-level architecture shared by attention and low-rank product models.}
+\label{fig:architecture}
+\end{figure}
+
+\section{Training and Evaluation Protocol}
+
+\subsection{Supervised chess policy/value training}
+
+The supervised training path consumes either PGN/CSV examples or a deterministic heuristic bootstrap dataset.  For a position $b$, the graph encoder returns a factor graph with metadata listing legal UCI moves and the target legal move index.  The policy loss is graph-level cross entropy over the legal factors:
+\begin{equation}
+  \mathcal{L}_{\text{policy}}(b,m^*) = -\log \frac{\exp \ell_{m^*}}{\sum_{m\in\mathcal{M}(b)}\exp \ell_m}.
+\end{equation}
+If a value target is present, a mean-squared value loss is added:
+\begin{equation}
+  \mathcal{L}=\mathcal{L}_{\text{policy}}+\lambda_v(v_\theta(b)-v^*)^2.
+\end{equation}
+Small sweeps in this report use 1024 examples from a Stockfish-generated CSV, three training epochs, hidden dimension 96, four layers, batch size 32, and value weight 0.25 unless otherwise noted.
+
+\subsection{Weak-pool Elo}
+
+We implemented an \alphagateau{}-style Elo estimator: for each pair of agents, collect win/draw/loss counts, convert smoothed match scores into rating-difference targets with the Elo logistic transform, and fit a weighted least-squares system with average rating fixed at 1000.  This matches the mathematical spirit of \alphagateau{}'s internal evaluation, but our baseline pools are much weaker.  Therefore weak-pool Elo is useful only as a regression sanity check: it tells us whether a model beats random, first-legal, and simple heuristic agents under a fixed protocol.
+
+\subsection{Hard baselines}
+
+To avoid fooling ourselves, we also evaluate against Stockfish at shallow depths using a fixed opening suite.  The guarded FGNN checkpoint that obtains high weak-pool Elo loses all games against Stockfish depth 1, 2, and 4 in the recorded hard-baseline run.  This evidence is central: sparse tactical factors alone do not make a strong chess engine.  Strength likely requires much larger training, search, and a better target distribution, ideally through MCTS/self-play or direct distillation from stronger engines.
+
+\section{Experiments}
+
+\subsection{Attention FGNN factor-structure sweep}
+
+Table~\ref{tab:attention-sweep} reports a bounded sweep over nine graph structures using the attention FGNN.  The primary supervised metric is policy loss on a held-out split.  We also report average incidence edges per legal-move factor, which measures graph density.
+
+\begin{table}[t]
+\centering
+\caption{Attention FGNN sweep on 1024 Stockfish-labeled examples.  Lower policy loss is better.}
+\label{tab:attention-sweep}
+\begin{tabular}{lrrr}
+\toprule
+Graph structure & Policy loss & Policy accuracy & Avg. edges/factor \\
+\midrule
+\texttt{discovered} & \textbf{2.6481} & 0.2422 & 2.13 \\
+\texttt{pawn} & 2.6823 & 0.2344 & 5.61 \\
+\texttt{motif} & 2.7366 & 0.2604 & 21.34 \\
+\texttt{tactical\_motifs} & 2.7526 & 0.2344 & 22.32 \\
+\texttt{king\_safety} & 2.7611 & 0.2266 & 17.98 \\
+\texttt{basic} & 2.7854 & 0.2604 & 2.00 \\
+\texttt{pin} & 2.8265 & 0.2109 & 2.01 \\
+\texttt{tactical} & 2.8748 & 0.2422 & 14.90 \\
+\texttt{fork} & 2.8999 & \textbf{0.2917} & 3.68 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The best attention policy loss comes from \texttt{discovered}.  This is interesting because \texttt{discovered} is sparse: it only slightly increases average arity over \texttt{basic}.  The richest graph, \texttt{tactical\_motifs}, is not best in this small-data regime, suggesting that adding many context edges can dilute or overfit when the dataset is small.
+
+\subsection{Low-rank product FGNN factor-structure sweep}
+
+Table~\ref{tab:lowrank-sweep} reports the same style of sweep for the low-rank product architecture.  The strongest supervised result is \texttt{pawn}; \texttt{motif} has the highest policy accuracy among the five structures tested.
+
+\begin{table}[t]
+\centering
+\caption{Low-rank product FGNN sweep on 1024 Stockfish-labeled examples.}
+\label{tab:lowrank-sweep}
+\begin{tabular}{lrrr}
+\toprule
+Graph structure & Policy loss & Policy accuracy & Avg. edges/factor \\
+\midrule
+\texttt{pawn} & \textbf{2.6696} & 0.2109 & 5.61 \\
+\texttt{motif} & 2.6895 & \textbf{0.2917} & 21.34 \\
+\texttt{tactical\_motifs} & 2.7256 & 0.2031 & 22.32 \\
+\texttt{basic} & 2.8192 & 0.2760 & 2.00 \\
+\texttt{discovered} & 2.8741 & 0.2344 & 2.13 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Weak-pool Elo results in Table~\ref{tab:weak-elo} tell a similar story: \texttt{lowrank\_lbp+pawn} is the strongest of the low-rank candidates in the small sweep and beats all three weak baselines in the 20-game-per-pair protocol.
+
+\begin{table}[t]
+\centering
+\caption{Weak-pool Elo sanity checks.  These ratings are internal to a pool containing the model, a heuristic player, a random player, and a first-legal player.  They are not human/FIDE ratings and are not official \alphagateau{} ratings.}
+\label{tab:weak-elo}
+\small
+\begin{tabular}{llrrr}
+\toprule
+Arch. & Structure & Elo & W/D/L heuristic & W/D/L random \\
+\midrule
+attention & \texttt{discovered} & 1409 & 20/0/0 & 18/0/2 \\
+attention & \texttt{pawn} & 1323 & 10/0/10 & 20/0/0 \\
+attention & \texttt{tactical\_motifs} & 1273 & 10/0/10 & 19/0/1 \\
+low-rank product & \texttt{pawn} & \textbf{1484} & \textbf{20/0/0} & \textbf{20/0/0} \\
+low-rank product & \texttt{motif} & 1323 & 10/0/10 & 20/0/0 \\
+low-rank product & \texttt{tactical\_motifs} & 1273 & 10/0/10 & 19/0/1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Hard-baseline result}
+
+The hard-baseline sanity check is intentionally sobering.  The best previously guarded checkpoint in the project, despite scoring 2043 internal Elo against a tiny weak pool and 2570 in an expanded weak deterministic pool, scored
+\begin{equation}
+  \text{FGNN vs Stockfish depth }1,2,4 = 0/0/20,\;0/0/20,\;0/0/20.
+\end{equation}
+This is not a failure of the factor-graph idea; it is evidence that the evaluation target matters.  Beating random and heuristic agents is not the same as matching \alphagateau{}'s MCTS-trained 2105 internal Elo checkpoint, and neither is the same as robust play against Stockfish.
+
+\section{Discussion}
+
+\subsection{What is novel here?}
+
+The novelty is not that graph neural networks can play chess; \alphagateau{} already establishes a strong graph-based direction.  Nor is it that factor graphs can express higher-order dependencies; FGNNs establish that.  The contribution is the particular representation bridge: legal moves are treated as factor nodes, and tactical chess concepts are encoded as sparse incidence rules.  This shifts the question from ``which fixed action label should be scored?'' to ``what local high-order relation does this legal move instantiate?''
+
+This design differs from \alphagateau{} in three ways.
+\begin{enumerate}[leftmargin=2em]
+  \item \textbf{Legal-only factors.}  \alphagateau{} builds a graph over valid move-like edges derived from an action design.  Our graph has exactly the legal moves in the current position as factors, so the policy head is naturally masked by construction.
+  \item \textbf{Higher-order context.}  \alphagateau{} edges are source-to-destination objects.  Our move factors can connect to more than two squares, allowing a single move representation to see pin rays, king rings, attackers, defenders, and pawn corridors in one factor neighborhood.
+  \item \textbf{Low-rank product option.}  The low-rank architecture makes the FGNN paper's product bottleneck explicit, creating multiplicative rank-space interactions among incident squares.
+\end{enumerate}
+
+The design also differs from molecular FGNNs.  In molecules, factors are centered at atoms and connect chemically adjacent atoms.  In chess, factors are centered at legal moves and connect tactically adjacent squares.  The analogy is structural rather than semantic: both domains use expert knowledge to define sparse high-order neighborhoods.
+
+\subsection{Why sparse factors may help}
+
+A chess move's tactical status often depends on a few squares, not all 64.  For example, a pinned rook move depends on the own king, the pinned rook, the pinner, and the line between them.  A pawn push depends on adjacent pawns, blockers, and promotion path.  A discovered attack depends on a slider, a moving blocker, and a target.  Sparse factors allow the model to repeatedly see these motifs with shared parameters rather than needing to infer them from dense global context.
+
+At the same time, sparsity is a knife-edge.  Too little context under-specifies tactics; too much context may add noise and computation.  Our preliminary sweep supports this: rich \texttt{tactical\_motifs} is not automatically best.  The strongest structures in small data are relatively interpretable: \texttt{discovered} for attention, \texttt{pawn} for low-rank product.
+
+\subsection{Why the current system is not yet a strong engine}
+
+There are four major missing ingredients.
+\begin{enumerate}[leftmargin=2em]
+  \item \textbf{Scale.}  The sweeps here are tiny compared with \alphagateau{}'s 500-iteration self-play runs.  A thousand Stockfish-labeled positions cannot teach robust chess.
+  \item \textbf{Search-coupled training.}  \alphagateau{}'s reported strength comes from a policy-value network trained with MCTS-generated targets and evaluated with MCTS.  Our preliminary sweeps mostly train static policies.
+  \item \textbf{Opponent strength.}  Weak-pool Elo can be gamed by deterministic heuristics.  Stockfish results show that hard baselines are necessary.
+  \item \textbf{Factor selection is handcrafted.}  The motif rules are plausible but incomplete.  Chess contains many higher-order relations not yet encoded: overloaded defenders, zugzwang, fortress structures, opposition, mating nets, exchange sacrifices, and long-horizon strategic plans.
+\end{enumerate}
+
+\section{Future Work}
+
+\paragraph{Full MCTS distillation and self-play.}
+The most important next step is to train the factor-graph policy-value model with MCTS-improved targets, either by reproducing the \alphagateau{} training loop or by distilling from Stockfish/MCTS searches.  Static one-move labels are not enough.
+
+\paragraph{Ablating factor motifs at scale.}
+The current motif sweep should be repeated with larger datasets, multiple seeds, and fixed compute budgets.  The key question is whether \texttt{pawn} remains strong for low-rank product models or whether it is a small-data artifact.
+
+\paragraph{Learned factor construction.}
+Handcrafted rules can seed useful structure, but the model could learn to propose additional context squares.  A hybrid approach could keep guaranteed source/destination/pin/pawn edges while using a learned sparse selector for additional context.
+
+\paragraph{Separate tactical factors.}
+Currently every factor is a legal move, and motifs only alter incidence.  A more literal factor-graph model could add separate constraint factors: pin factors, king-safety factors, pawn-chain factors, and material-exchange factors.  Legal-move factors would then communicate with these constraints through square variables.
+
+\paragraph{Official \alphagateau{} comparison.}
+A fair comparison requires loading the official checkpoint, using the same MCTS simulation count, and pitting our model against the 2105 checkpoint under the same match protocol.  Until then, all comparisons to \alphagateau{} are architectural, not strength-equivalent.
+
+\section{Conclusion}
+
+This project explores chess as a high-order relational prediction problem.  Inspired by \alphagateau{}, we represent moves as graph objects.  Inspired by FGNNs, we elevate moves into factor nodes that can connect more than two square variables.  Inspired by molecular modeling, we design factor neighborhoods around domain-specific constraints: not valence and functional groups, but pins, discovered attacks, pawn races, king safety, and attack/defense neighborhoods.
+
+The result is a sparse legal-move factor graph architecture with two message-passing variants.  Preliminary evidence suggests that factor choice matters and that low-rank product aggregation is trainable.  The strongest small-sweep result is low-rank product message passing with pawn-context factors.  However, the system is not yet a strong chess engine and should not be presented as matching \alphagateau{}'s reported 2105 internal Elo.  The honest conclusion is more interesting: we have built a representation substrate that makes chess tactics explicit enough to study, ablate, and eventually integrate with real self-play search.
+
+\appendix
+
+\section{Implementation Pointers}
+
+The main implementation files are:
+\begin{itemize}[leftmargin=2em]
+  \item \texttt{src/data/chess\_graph.py}: graph construction, square/move/edge features, and tactical incidence rules.
+  \item \texttt{src/models/chess\_fgnn.py}: attention FGNN and low-rank product FGNN layers.
+  \item \texttt{src/training/train\_chess.py}: supervised training entry point.
+  \item \texttt{src/chess\_bot.py}: checkpoint loading and move selection.
+  \item \texttt{scripts/sweep\_chess\_factor\_structures.py}: factor-structure sweep runner supporting \texttt{--architecture fgnn} and \texttt{--architecture lowrank\_lbp}.
+  \item \texttt{scripts/evaluate\_stockfish\_baseline.py}: Stockfish hard-baseline evaluation.
+\end{itemize}
+
+\section{Exact Incidence Procedure}
+
+For a graph structure $\tau$ and move $m$, the implementation follows:
+\begin{enumerate}[leftmargin=2em]
+  \item Initialize incidence with $(\operatorname{from}(m),\texttt{from})$ and $(\operatorname{to}(m),\texttt{to})$.
+  \item If $\tau$ requires kings, append both kings as \texttt{context}.
+  \item If $\tau$ requires path squares, append all strictly intermediate aligned ray squares as \texttt{path}.
+  \item If $\tau$ requires attack context, append the first 12 unique squares from the attack-context procedure.
+  \item If $\tau$ requires motifs, append pin, discovered, fork, pawn, and/or king-safety context according to Table~\ref{tab:structures}.
+  \item Deduplicate by $(\text{square},\text{role})$, not merely by square.  Thus a square may appear twice if it has two roles, for example as both \texttt{to} and \texttt{context}.
+\end{enumerate}
+
+\section{Low-Rank Product Layer Details}
+
+For each incidence edge $(c,i)$, the implemented layer constructs
+\begin{equation}
+  u_{ci} = [h_i,g_c,t_{ci}], \qquad r_{ci}=M_r(u_{ci}), \qquad q_{ci}=M_q(u_{ci}),
+\end{equation}
+where $M_r$ is an MLP and $M_q$ is a linear gate.  Positive rank messages are
+\begin{equation}
+  p_{ci}=\operatorname{softplus}(r_{ci})+10^{-4}.
+\end{equation}
+Variable-to-factor aggregation is
+\begin{equation}
+  z_c=\exp\left(\operatorname{clip}\left(\frac{1}{|\N(c)|}\sum_{i\in\N(c)}\sigma(q_{ci})\odot \log p_{ci}, -8, 8\right)\right),
+\end{equation}
+followed by a linear projection, residual connection, layer normalization, and feed-forward block.  The factor-to-variable pass repeats the same pattern with updated factor embeddings and groups by variable index.  The rank dimension $R$ is configured by \texttt{rank\_dim}.
+
+\section{Reproducibility Commands}
+
+Representative commands used during verification include:
+\begin{verbatim}
+python -m pytest tests/test_chess_graph.py tests/test_chess_bot_guard.py -q
+
+python -m src.training.train_chess \
+  --config configs/chess_lowrank_lbp_smoke.yaml
+
+python scripts/sweep_chess_factor_structures.py \
+  --architecture lowrank_lbp \
+  --structures basic discovered pawn motif tactical_motifs \
+  --data-path outputs/stockfish2/examples.csv \
+  --max-positions 1024 --epochs 3 \
+  --hidden-dim 96 --rank-dim 96 --num-layers 4 \
+  --batch-size 32 --device auto
+
+python -m src.evaluation.chess_elo \
+  --checkpoint outputs/factor_sweeps_lowrank/best_lowrank_lbp_pawn.pt \
+  --games-per-pair 20 --max-plies 120 \
+  --material-adjudication-threshold 1.0 \
+  --repeat-deterministic
+\end{verbatim}
+
+\section{Ethical and Epistemic Caveats}
+
+The report uses the word ``Elo'' only for internal pool ratings.  Such ratings are sensitive to the opponent pool and are not comparable across pools.  A model can obtain a large weak-pool rating by reliably beating weak deterministic opponents while still losing to shallow Stockfish.  Any future public claim should distinguish: supervised policy accuracy, weak-pool internal Elo, official \alphagateau{}-protocol Elo, Stockfish match score, and human rating.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}
