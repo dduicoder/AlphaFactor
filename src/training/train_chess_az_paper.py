@@ -12,9 +12,9 @@ import numpy as np
 import torch
 
 from src.chess_bot import load_model
-from src.evaluation.chess_elo import MCTSAgent, play_game
-from src.rl.chess_mcts import ModelPolicyValue
-from src.rl.self_play import generate_self_play_examples
+from src.evaluation.chess_elo import material_balance_for_white
+from src.rl.chess_mcts import BatchedChessMCTS, BatchedModelPolicyValue, ModelPolicyValue
+from src.rl.self_play import generate_batched_self_play_examples, generate_self_play_examples
 from src.training.train_chess_az import append_replay, load_replay, save_checkpoint, train_on_replay
 from src.training.train_chess_mcts import checkpoint_config
 from src.training.train_synthetic import resolve_device
@@ -150,6 +150,23 @@ def choose_closest_opponents(
     return candidates[:n_matches]
 
 
+def _ranked_board_score_for_white(board: chess.Board, material_adjudication_threshold: float) -> float:
+    if board.is_checkmate():
+        return -1.0 if board.turn == chess.WHITE else 1.0
+    outcome = board.outcome(claim_draw=True)
+    if outcome is not None and outcome.winner is not None:
+        return 1.0 if outcome.winner == chess.WHITE else -1.0
+    if material_adjudication_threshold > 0:
+        material = material_balance_for_white(board)
+        if abs(material) >= material_adjudication_threshold:
+            return 1.0 if material > 0 else -1.0
+    return 0.0
+
+
+def _agent_is_to_move(board: chess.Board, agent_is_white: bool) -> bool:
+    return (board.turn == chess.WHITE and agent_is_white) or (board.turn == chess.BLACK and not agent_is_white)
+
+
 def play_ranked_match(
     player: RankedCheckpoint,
     opponent: RankedCheckpoint,
@@ -161,29 +178,72 @@ def play_ranked_match(
     material_adjudication_threshold: float,
     c_puct: float,
     log_every: int,
+    mcts_leaf_batch_size: int,
 ) -> tuple[list[int], list[dict[str, Any]]]:
-    agent_a = MCTSAgent(player.checkpoint, device, simulations=simulations, name=player.name, c_puct=c_puct)
-    agent_b = MCTSAgent(opponent.checkpoint, device, simulations=simulations, name=opponent.name, c_puct=c_puct)
-    agent_a.evaluator.model.graph_structure = graph_structure
-    agent_b.evaluator.model.graph_structure = graph_structure
+    """Play a checkpoint match with batched GPU MCTS across all games.
+
+    The old evaluator loop instantiated single-board MCTS agents and therefore
+    did one model forward per selected leaf.  Ranking can be as expensive as
+    training in paper-scale runs, so this match runner batches all boards whose
+    side-to-move belongs to the same checkpoint at each ply.
+    """
+
+    if games <= 0:
+        return [0, 0, 0], []
+
+    eval_player = BatchedModelPolicyValue(player.checkpoint, device=device)
+    eval_opponent = BatchedModelPolicyValue(opponent.checkpoint, device=device)
+    eval_player.model.graph_structure = graph_structure
+    eval_opponent.model.graph_structure = graph_structure
+    mcts_player = BatchedChessMCTS(
+        eval_player, num_simulations=simulations, c_puct=c_puct, leaf_batch_size=mcts_leaf_batch_size
+    )
+    mcts_opponent = BatchedChessMCTS(
+        eval_opponent, num_simulations=simulations, c_puct=c_puct, leaf_batch_size=mcts_leaf_batch_size
+    )
+
+    boards = [chess.Board() for _ in range(games)]
+    player_is_white = [game_idx % 2 == 0 for game_idx in range(games)]
+    move_records: list[list[str]] = [[] for _ in range(games)]
+
+    print(
+        f"ranking_match {player.name} vs {opponent.name} games={games} sims={simulations} mode=batched_gpu",
+        flush=True,
+    )
+    for ply in range(max_plies):
+        active = [idx for idx, board in enumerate(boards) if not board.is_game_over(claim_draw=True)]
+        if not active:
+            break
+        player_indices = [idx for idx in active if _agent_is_to_move(boards[idx], player_is_white[idx])]
+        opponent_indices = [idx for idx in active if idx not in set(player_indices)]
+
+        for indices, mcts in ((player_indices, mcts_player), (opponent_indices, mcts_opponent)):
+            if not indices:
+                continue
+            mcts.reset()
+            policies = mcts.policy_many([boards[idx] for idx in indices], temperature=0.0, add_noise=False)
+            for idx, policy in zip(indices, policies):
+                if policy:
+                    move = max(policy, key=policy.get)
+                else:
+                    move = next(iter(boards[idx].legal_moves))
+                if move not in boards[idx].legal_moves:
+                    move = next(iter(boards[idx].legal_moves))
+                move_records[idx].append(move.uci())
+                boards[idx].push(move)
+
+        if log_every > 0 and (ply == 0 or (ply + 1) % log_every == 0):
+            active_after = sum(1 for board in boards if not board.is_game_over(claim_draw=True))
+            print(
+                f"ranking_match {player.name} vs {opponent.name} ply={ply + 1}/{max_plies} active={active_after}/{games}",
+                flush=True,
+            )
 
     wdl = [0, 0, 0]
     game_records: list[dict[str, Any]] = []
-    for game_idx in range(games):
-        if game_idx == 0 or (log_every > 0 and (game_idx + 1) % log_every == 0):
-            print(
-                f"ranking_match {player.name} vs {opponent.name} "
-                f"game={game_idx + 1}/{games} sims={simulations}",
-                flush=True,
-            )
-        a_is_white = game_idx % 2 == 0
-        white, black = (agent_a, agent_b) if a_is_white else (agent_b, agent_a)
-        white_score, moves = play_game(
-            white,
-            black,
-            max_plies=max_plies,
-            material_adjudication_threshold=material_adjudication_threshold,
-        )
+    for game_idx, board in enumerate(boards):
+        a_is_white = player_is_white[game_idx]
+        white_score = _ranked_board_score_for_white(board, material_adjudication_threshold)
         score_a = white_score if a_is_white else -white_score
         if score_a > 0:
             wdl[0] += 1
@@ -193,15 +253,14 @@ def play_ranked_match(
             wdl[1] += 1
         game_records.append(
             {
-                "white": white.name,
-                "black": black.name,
+                "white": player.name if a_is_white else opponent.name,
+                "black": opponent.name if a_is_white else player.name,
                 "white_score": white_score,
                 "score_for_player": score_a,
-                "moves": moves,
+                "moves": move_records[game_idx],
             }
         )
     return wdl, game_records
-
 
 def rank_checkpoint(
     checkpoint_name: str,
@@ -219,6 +278,7 @@ def rank_checkpoint(
     c_puct: float,
     games_dir: Path,
     log_every: int,
+    mcts_leaf_batch_size: int,
 ) -> dict[str, Any]:
     data = load_ranking(ranking_path, base_name=base_name, base_checkpoint=base_checkpoint)
     data["checkpoints"][checkpoint_name] = str(checkpoint_path)
@@ -242,6 +302,7 @@ def rank_checkpoint(
             material_adjudication_threshold=material_adjudication_threshold,
             c_puct=c_puct,
             log_every=log_every,
+            mcts_leaf_batch_size=mcts_leaf_batch_size,
         )
         for result in ([1.0] * wdl[0] + [0.0] * wdl[1] + [-1.0] * wdl[2]):
             add_match_result(data["results"], checkpoint_name, opponent_name, result)
@@ -289,7 +350,10 @@ def main() -> None:
     parser.add_argument("--iterations", type=int, default=500)
     parser.add_argument("--checkpoint-every", type=int, default=2)
     parser.add_argument("--num-games-per-iteration", type=int, default=256)
+    parser.add_argument("--self-play-batch-size", type=int, default=32)
+    parser.add_argument("--serial-self-play", action="store_true", help="Disable batched MCTS self-play and use the legacy one-game-at-a-time path.")
     parser.add_argument("--num-simulations", type=int, default=128)
+    parser.add_argument("--mcts-leaf-batch-size", type=int, default=4)
     parser.add_argument("--self-play-max-plies", type=int, default=512)
     parser.add_argument("--move-temperature-plies", type=int, default=12)
     parser.add_argument("--epochs-per-iteration", type=int, default=1)
@@ -343,32 +407,67 @@ def main() -> None:
     save_ranking(ranking_path, ranking_data)
 
     for iteration in range(1, args.iterations + 1):
-        evaluator = ModelPolicyValue(str(current_checkpoint), device=device)
+        evaluator_cls = ModelPolicyValue if args.serial_self_play else BatchedModelPolicyValue
+        evaluator = evaluator_cls(str(current_checkpoint), device=device)
         evaluator.model.graph_structure = args.graph_structure
         new_examples = []
+        mode = "serial" if args.serial_self_play else "batched_gpu"
         print(
-            f"iteration={iteration} self_play_start games={args.num_games_per_iteration} "
-            f"sims={args.num_simulations} max_plies={args.self_play_max_plies}",
+            f"iteration={iteration} self_play_start mode={mode} games={args.num_games_per_iteration} "
+            f"batch_size={args.self_play_batch_size} sims={args.num_simulations} "
+            f"max_plies={args.self_play_max_plies}",
             flush=True,
         )
-        for game_idx in range(args.num_games_per_iteration):
-            game_examples = generate_self_play_examples(
-                evaluator,
-                num_games=1,
-                num_simulations=args.num_simulations,
-                max_plies=args.self_play_max_plies,
-                move_temperature_plies=args.move_temperature_plies,
-                seed=args.seed + iteration * 1_000_000 + game_idx,
-                c_puct=args.c_puct,
-                material_adjudication_scale=args.material_adjudication_scale,
-            )
-            new_examples.extend(game_examples)
-            if game_idx == 0 or (
-                args.self_play_log_every > 0 and (game_idx + 1) % args.self_play_log_every == 0
-            ):
+        if args.serial_self_play:
+            for game_idx in range(args.num_games_per_iteration):
+                game_examples = generate_self_play_examples(
+                    evaluator,
+                    num_games=1,
+                    num_simulations=args.num_simulations,
+                    max_plies=args.self_play_max_plies,
+                    move_temperature_plies=args.move_temperature_plies,
+                    seed=args.seed + iteration * 1_000_000 + game_idx,
+                    c_puct=args.c_puct,
+                    material_adjudication_scale=args.material_adjudication_scale,
+                )
+                new_examples.extend(game_examples)
+                if game_idx == 0 or (
+                    args.self_play_log_every > 0 and (game_idx + 1) % args.self_play_log_every == 0
+                ):
+                    print(
+                        f"iteration={iteration} self_play_game={game_idx + 1}/"
+                        f"{args.num_games_per_iteration} examples={len(new_examples)}",
+                        flush=True,
+                    )
+        else:
+            games_done = 0
+            chunk_size = max(1, int(args.self_play_batch_size))
+            chunk_idx = 0
+            while games_done < args.num_games_per_iteration:
+                chunk_idx += 1
+                games_in_chunk = min(chunk_size, args.num_games_per_iteration - games_done)
                 print(
-                    f"iteration={iteration} self_play_game={game_idx + 1}/"
-                    f"{args.num_games_per_iteration} examples={len(new_examples)}",
+                    f"iteration={iteration} self_play_chunk_start chunk={chunk_idx} "
+                    f"games={games_done + 1}-{games_done + games_in_chunk}/{args.num_games_per_iteration}",
+                    flush=True,
+                )
+                chunk_examples = generate_batched_self_play_examples(
+                    evaluator,
+                    num_games=games_in_chunk,
+                    num_simulations=args.num_simulations,
+                    max_plies=args.self_play_max_plies,
+                    move_temperature_plies=args.move_temperature_plies,
+                    seed=args.seed + iteration * 1_000_000 + games_done,
+                    c_puct=args.c_puct,
+                    material_adjudication_scale=args.material_adjudication_scale,
+                    progress_every=args.self_play_log_every,
+                    mcts_leaf_batch_size=args.mcts_leaf_batch_size,
+                )
+                new_examples.extend(chunk_examples)
+                games_done += games_in_chunk
+                print(
+                    f"iteration={iteration} self_play_chunk_done chunk={chunk_idx} "
+                    f"games_done={games_done}/{args.num_games_per_iteration} examples={len(new_examples)}",
                     flush=True,
                 )
         print(f"iteration={iteration} self_play_done examples={len(new_examples)}", flush=True)
@@ -420,6 +519,7 @@ def main() -> None:
                 c_puct=args.c_puct,
                 games_dir=games_dir,
                 log_every=args.rank_log_every,
+                mcts_leaf_batch_size=args.mcts_leaf_batch_size,
             )
             ranking_record = {
                 "checkpoint_name": checkpoint_name,

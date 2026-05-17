@@ -4,8 +4,31 @@ import torch
 from src.data.chess_graph import board_to_factor_graph
 from src.data.factor_graph_batch import collate_factor_graphs
 from src.models.chess_fgnn import chess_policy_value_loss
-from src.rl.chess_mcts import ChessMCTS, HeuristicPolicyValue
-from src.rl.self_play import ChessSelfPlayDataset, generate_self_play_examples
+from src.rl.chess_mcts import BatchedChessMCTS, ChessMCTS, HeuristicPolicyValue
+from src.rl.self_play import ChessSelfPlayDataset, generate_batched_self_play_examples, generate_self_play_examples
+
+
+
+
+class CountingUniformBatchEvaluator:
+    def __init__(self):
+        self.calls = 0
+        self.batch_sizes = []
+
+    def evaluate_many(self, boards):
+        self.calls += 1
+        self.batch_sizes.append(len(boards))
+        out = []
+        for board in boards:
+            legal = list(board.legal_moves)
+            if legal:
+                out.append((0.0, {move: 1.0 / len(legal) for move in legal}))
+            else:
+                out.append((0.0, {}))
+        return out
+
+    def evaluate(self, board):
+        return self.evaluate_many([board])[0]
 
 
 class MateFirstEvaluator:
@@ -67,6 +90,42 @@ def test_soft_policy_targets_collate_and_loss():
 def test_self_play_examples_make_dataset_graphs():
     examples = generate_self_play_examples(HeuristicPolicyValue(), num_games=1, num_simulations=2, max_plies=3)
     assert examples
+    dataset = ChessSelfPlayDataset(examples)
+    graph = dataset[0]
+    assert graph.metadata["policy_target"].shape == (graph.num_factors,)
+    assert abs(float(graph.metadata["policy_target"].sum()) - 1.0) < 1e-6
+
+def test_batched_mcts_batches_leaf_evaluations_across_roots():
+    evaluator = CountingUniformBatchEvaluator()
+    boards = [chess.Board(), chess.Board()]
+    boards[1].push(chess.Move.from_uci("d2d4"))
+    mcts = BatchedChessMCTS(evaluator, num_simulations=3)
+
+    policies = mcts.policy_many(boards, temperature=1.0)
+
+    assert len(policies) == 2
+    for board, policy in zip(boards, policies):
+        assert set(policy) == set(board.legal_moves)
+        assert abs(sum(policy.values()) - 1.0) < 1e-6
+    # One root expansion batch plus one leaf batch per simulation, not one
+    # evaluator call per root per simulation.
+    assert evaluator.calls <= 4
+    assert max(evaluator.batch_sizes) >= 2
+
+
+def test_batched_self_play_examples_use_batch_evaluator():
+    evaluator = CountingUniformBatchEvaluator()
+    examples = generate_batched_self_play_examples(
+        evaluator,
+        num_games=2,
+        num_simulations=2,
+        max_plies=3,
+        seed=7,
+    )
+
+    assert examples
+    assert evaluator.calls <= 9
+    assert max(evaluator.batch_sizes) >= 1
     dataset = ChessSelfPlayDataset(examples)
     graph = dataset[0]
     assert graph.metadata["policy_target"].shape == (graph.num_factors,)

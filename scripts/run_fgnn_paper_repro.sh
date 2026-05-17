@@ -13,7 +13,9 @@ python -m src.training.train_chess_az_paper \
   --iterations "${ITERATIONS:-500}" \
   --checkpoint-every "${CHECKPOINT_EVERY:-2}" \
   --num-games-per-iteration "${SELFPLAY_GAMES:-256}" \
+  --self-play-batch-size "${SELFPLAY_BATCH_SIZE:-32}" \
   --num-simulations "${SELFPLAY_SIMS:-128}" \
+  --mcts-leaf-batch-size "${MCTS_LEAF_BATCH_SIZE:-4}" \
   --self-play-max-plies "${SELFPLAY_MAX_PLIES:-512}" \
   --epochs-per-iteration "${EPOCHS_PER_ITERATION:-1}" \
   --batch-size "${BATCH_SIZE:-128}" \
