@@ -6,11 +6,12 @@ This repository is a non-destructive cleaned copy of the working project.
 
 - Core Python package: `src/`
 - Regression tests: `tests/`
+- GitHub Actions workflow: `.github/workflows/tests.yml`
 - Experiment configs: `configs/`
 - Repro/evaluation scripts: `scripts/`
 - Experiment notes: `docs/experiments/` with machine-specific host paths redacted
 - Report source/PDF: `report/chess_fgnn_report.tex`, `report/references.bib`, `report/chess_fgnn_report.pdf`
-- Reference PDFs: `papers/AlphaGATEAU.pdf`, `papers/FGNN.pdf`
+- Reference paper notes: `papers/README.md`; third-party PDFs are intentionally not tracked
 - Small presentation/evidence assets: `artifacts/chess_fgnn_architecture.svg`, reconstructed AlphaGATEAU Figure-5 artifacts
 
 ## Excluded
@@ -20,6 +21,7 @@ This repository is a non-destructive cleaned copy of the working project.
 - `__pycache__/`, `.pytest_cache/`, `.DS_Store`
 - Old drafts/slides/submission templates and one-off screenshots
 - Machine-specific credentials or SSH commands
+- Locally downloaded third-party PDFs under `papers/*.pdf`
 
 ## Current remote long run
 

@@ -9,7 +9,7 @@ Clean research repository for a chess policy/value model that combines AlphaGATE
 - `configs/` — smoke and larger experiment configs.
 - `scripts/` — sweep/evaluation/plotting helpers.
 - `report/` — arXiv-style report source and compiled PDF.
-- `papers/` — local copies of the reference AlphaGATEAU and FGNN papers used for the project.
+- `papers/` — citation notes for the reference AlphaGATEAU and FGNN papers; PDFs are local-only and ignored.
 - `artifacts/` — small presentation/evidence artifacts only; no checkpoints or run logs.
 
 ## What is intentionally excluded
@@ -24,7 +24,7 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-For Linux/CUDA machines, `requirements.txt` pins PyTorch CUDA 12.4 wheels. On macOS, it installs default PyTorch.
+For Linux/CUDA machines, `requirements.txt` currently pins PyTorch CUDA 12.4 wheels. GitHub Actions installs a portable CPU PyTorch wheel explicitly in `.github/workflows/tests.yml`.
 
 ## Verify
 
@@ -57,7 +57,9 @@ python -m src.training.train_chess_az_paper \
   --graph-structure tactical_motifs \
   --iterations 500 \
   --num-games-per-iteration 256 \
+  --self-play-batch-size 128 \
   --num-simulations 128 \
+  --mcts-leaf-batch-size 4 \
   --rank-matches 5 \
   --rank-games 64 \
   --rank-simulations 128
@@ -71,6 +73,14 @@ python scripts/plot_fgnn_paper_curve.py \
   --run-name fgnn_paper_repro \
   --output-dir artifacts/fgnn_paper_repro
 ```
+
+
+## GitHub/public-release hygiene
+
+- No checkpoints, replay buffers, run logs, `.omx/` state, or credentials are tracked.
+- Third-party PDFs are not redistributed; see `papers/README.md`.
+- A GitHub Actions test workflow is included at `.github/workflows/tests.yml`.
+- Choose a license deliberately before publishing; see `docs/github_release_checklist.md`.
 
 ## Important evaluation note
 

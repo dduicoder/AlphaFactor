@@ -40,3 +40,6 @@ report/*.fdb_latexmk
 # Local scratch
 scratch/
 tmp/
+
+# Locally downloaded reference PDFs; keep links/citations in papers/README.md.
+papers/*.pdf
